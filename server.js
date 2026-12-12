@@ -37,17 +37,34 @@ function escapeRegex(string) {
     return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function escapeHtml(value) {
+    return String(value === undefined || value === null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
+
 // ==========================================
 // TELEGRAM BOT UTILITY
 // ==========================================
 function sendTelegramMessage(message) {
     if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
         console.log("⚠️ Telegram credentials missing. Message not sent.");
-        return;
+        return Promise.resolve(false);
     }
     const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`;
-    axios.post(url, { chat_id: TELEGRAM_CHAT_ID, text: message, parse_mode: 'HTML' })
-        .catch(err => console.error("Telegram Notification Error:", err.message));
+    return axios.post(url, { chat_id: TELEGRAM_CHAT_ID, text: message, parse_mode: 'HTML', disable_web_page_preview: true })
+        .then(res => {
+            if (res.data && res.data.ok === false) {
+                console.error("Telegram rejected message:", res.data.description);
+            }
+            return true;
+        })
+        .catch(err => {
+            const detail = err.response && err.response.data ? JSON.stringify(err.response.data) : err.message;
+            console.error("Telegram Notification Error:", detail);
+            return false;
+        });
 }
 
 const mongooseOptions = {
@@ -417,7 +434,7 @@ app.post('/api/register', async (req, res) => {
         const newUser = new User({ phone, password: hashedPassword, name: name || 'New Player', balance: 0, bonusBalance: 0 });
         await newUser.save();
 
-        sendTelegramMessage(`🟢 <b>NEW USER REGISTRATION</b>\n👤 Name: ${newUser.name}\n📱 Phone: ${newUser.phone}`);
+        sendTelegramMessage(`🟢 <b>NEW USER REGISTRATION</b>\n👤 Name: ${escapeHtml(newUser.name)}\n📱 Phone: ${escapeHtml(newUser.phone)}`);
         res.json({ success: true, user: { name: newUser.name, balance: newUser.balance, bonusBalance: newUser.bonusBalance, phone: newUser.phone } });
     } catch (error) { res.status(500).json({ success: false, message: 'Server error' }); }
 });
@@ -453,6 +470,17 @@ app.post('/api/login', async (req, res) => {
     }
 });
 
+// Quick diagnostic: GET /api/telegram-test shows whether credentials are set
+// and sends a test message to the configured chat.
+app.get('/api/telegram-test', async (req, res) => {
+    const configured = !!(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID);
+    if (!configured) {
+        return res.status(500).json({ success: false, configured, message: 'TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is missing.' });
+    }
+    const sent = await sendTelegramMessage('✅ <b>MegaOdds test</b>\nTelegram notifications are working.');
+    res.json({ success: sent, configured, message: sent ? 'Test message sent.' : 'Telegram rejected the message. Check server logs.' });
+});
+
 app.post('/api/deposit', async (req, res) => {
     try {
         const { userPhone, amount, method } = req.body;
@@ -465,13 +493,21 @@ app.post('/api/deposit', async (req, res) => {
         if (formattedPhone.startsWith('7') || formattedPhone.startsWith('1')) formattedPhone = '254' + formattedPhone;
 
         const reference = "DEP" + Date.now();
+        // APP_URL may be configured with or without the trailing /api.
+        const appBase = String(process.env.APP_URL || 'https://api.megaodds.co.ke')
+            .trim()
+            .replace(/\/+$/, '')
+            .replace(/\/api$/i, '');
         const payload = {
             api_key: "MGPYBAF7Rfi9", email: "kanyingiwaitara@gmail.com", amount: amount, msisdn: formattedPhone,
-            callback_url: `${process.env.APP_URL || 'https://api.megaodds.co.ke/api'}/api/megapay/webhook`,
+            callback_url: `${appBase}/api/megapay/webhook`,
             description: "MegaOdds Deposit", reference: reference
         };
 
         await axios.post('https://megapay.co.ke/backend/v1/initiatestk', payload);
+
+        sendTelegramMessage(`🟡 <b>DEPOSIT REQUEST</b>\n👤 Name: ${escapeHtml(user.name || 'Player')}\n📱 User: ${escapeHtml(user.phone)}\n💰 Amount: KES ${Number(amount)}\n🏦 Method: ${escapeHtml(method || 'M-Pesa')}\n🧾 Ref: ${reference}`);
+
         await Transaction.create({ refId: reference, userPhone: user.phone, type: 'deposit', method: method || 'M-Pesa', amount: Number(amount), status: 'Pending' });
 
         res.status(200).json({ success: true, message: "STK Push Sent! Check your phone.", newBalance: user.balance, refId: reference });
@@ -480,41 +516,78 @@ app.post('/api/deposit', async (req, res) => {
 
 app.post('/api/megapay/webhook', async (req, res) => {
     res.status(200).send("OK");
-    const data = req.body;
+    const data = req.body || {};
     try {
-        if ((data.ResponseCode !== undefined ? data.ResponseCode : data.ResultCode) != 0) return; 
+        console.log('[MEGAPAY] Callback received:', JSON.stringify(data));
 
-        const amount = parseFloat(data.TransactionAmount || data.amount || data.Amount);
-        const receipt = data.TransactionReceipt || data.MpesaReceiptNumber;
-        let rawPhone = (data.Msisdn || data.phone || data.PhoneNumber).toString();
+        const code = data.ResponseCode !== undefined ? data.ResponseCode
+            : (data.ResultCode !== undefined ? data.ResultCode
+            : (data.status !== undefined ? data.status : undefined));
+        if (code !== undefined && code !== null && String(code).toLowerCase() !== '0' && String(code).toLowerCase() !== 'success') {
+            console.log('[MEGAPAY] Ignoring non-success callback, status:', code);
+            return;
+        }
+
+        const amount = parseFloat(String(data.TransactionAmount || data.amount || data.Amount || '').replace(/[^\d.]/g, ''));
+        const receipt = data.TransactionReceipt || data.MpesaReceiptNumber || data.receipt || ('MP' + Date.now());
+        const rawPhoneValue = data.Msisdn || data.msisdn || data.phone || data.PhoneNumber || data.Phone || '';
+        let rawPhone = String(rawPhoneValue).replace(/\D/g, '');
+
+        if (!rawPhone) {
+            console.log('[MEGAPAY] No phone number in callback payload.');
+            return;
+        }
+        if (!amount || isNaN(amount)) {
+            console.log('[MEGAPAY] No valid amount in callback payload.');
+            return;
+        }
+
         let phone0 = rawPhone.startsWith('254') ? '0' + rawPhone.substring(3) : rawPhone;
         let phone254 = rawPhone.startsWith('0') ? '254' + rawPhone.substring(1) : rawPhone;
 
         const user = await User.findOne({ $or: [{ phone: phone0 }, { phone: phone254 }, { phone: rawPhone }] });
-        if (!user) return;
+        if (!user) {
+            console.log('[MEGAPAY] No user found for phone:', rawPhone);
+            return;
+        }
         const existingTx = await Transaction.findOne({ refId: receipt });
         if (existingTx) return;
 
         user.balance += amount; await user.save();
         await Transaction.create({ refId: receipt, userPhone: user.phone, type: "deposit", method: "M-Pesa", amount: amount, status: "Success" });
         sendPushNotification(user.phone, "Deposit Successful", `Your deposit of KES ${amount} has been credited.`, "deposit");
-        sendTelegramMessage(`💵 <b>SUCCESSFUL DEPOSIT</b>\n📱 User: ${user.phone}\n💰 Amount: KES ${amount}\n🧾 Ref: ${receipt}`);
-    } catch (err) {}
+        sendTelegramMessage(`💵 <b>SUCCESSFUL DEPOSIT</b>\n📱 User: ${escapeHtml(user.phone)}\n💰 Amount: KES ${amount}\n🧾 Ref: ${escapeHtml(receipt)}`);
+    } catch (err) {
+        console.error('[MEGAPAY] Webhook processing error:', err.message);
+    }
 });
 
 app.post('/api/withdraw', async (req, res) => {
     try {
         const { userPhone, amount, method } = req.body;
-        const user = await User.findOne({ phone: userPhone });
-        if (!user || user.balance < amount) return res.status(400).json({ success: false, message: 'Insufficient funds.' });
+        const amountNum = Number(amount);
+        const payoutMethod = method || 'M-Pesa';
 
-        user.balance -= Number(amount); await user.save();
+        if (!amountNum || isNaN(amountNum) || amountNum <= 0) {
+            return res.status(400).json({ success: false, message: 'Invalid withdrawal amount.' });
+        }
+
+        const user = await User.findOne({ phone: userPhone });
+        if (!user || user.balance < amountNum) return res.status(400).json({ success: false, message: 'Insufficient funds.' });
+
+        user.balance -= amountNum; await user.save();
         const refId = 'WD-' + Math.floor(100000 + Math.random() * 900000);
-        await Transaction.create({ refId, userPhone, type: 'withdraw', method, amount: -Number(amount), status: 'Success' });
-        sendPushNotification(user.phone, "Withdrawal Sent", `KES ${amount} has been sent to your M-Pesa.`, "withdraw");
-        sendTelegramMessage(`🔴 <b>WITHDRAWAL REQUEST</b>\n📱 User: ${user.phone}\n💰 Amount: KES ${amount}\n🏦 Method: ${method || 'M-Pesa'}\n🧾 Ref: ${refId}`);
+
+        // Notify first so a failed transaction insert can never swallow the alert.
+        sendTelegramMessage(`🔴 <b>WITHDRAWAL REQUEST</b>\n👤 Name: ${escapeHtml(user.name || 'Player')}\n📱 User: ${escapeHtml(user.phone)}\n💰 Amount: KES ${amountNum}\n🏦 Method: ${escapeHtml(payoutMethod)}\n🧾 Ref: ${refId}`);
+
+        await Transaction.create({ refId, userPhone: user.phone, type: 'withdraw', method: payoutMethod, amount: -amountNum, status: 'Success' });
+        sendPushNotification(user.phone, "Withdrawal Sent", `KES ${amountNum} has been sent to your M-Pesa.`, "withdraw");
         res.json({ success: true, newBalance: user.balance, refId });
-    } catch (error) { res.status(500).json({ success: false }); }
+    } catch (error) {
+        console.error('Withdrawal error:', error.message);
+        res.status(500).json({ success: false, message: 'Withdrawal could not be processed.' });
+    }
 });
 
 app.get('/api/balance/:phone', async (req, res) => {
@@ -705,6 +778,25 @@ app.post('/api/place-bet', async (req, res) => {
         const ticketId = 'TXN-' + Math.floor(Math.random() * 900000 + 100000);
         const newBet = new Bet({ ticketId, userPhone, stake, potentialWin, selections: processedSelections, type: betType || 'Sports' });
         await newBet.save();
+
+        const slipLines = processedSelections.slice(0, 6).map(s => {
+            const match = escapeHtml(s.match || 'Match');
+            const market = escapeHtml(s.market || 'Market');
+            const pick = escapeHtml(s.pick || 'Pick');
+            const odds = escapeHtml(s.odds || '');
+            return `• ${match}\n   ${market} — <b>${pick}</b>${odds ? ' @ ' + odds : ''}`;
+        }).join('\n');
+        const extraLegs = processedSelections.length > 6 ? `\n… +${processedSelections.length - 6} more selection(s)` : '';
+        sendTelegramMessage(
+            `🎟️ <b>NEW BET PLACED</b>\n` +
+            `👤 Name: ${escapeHtml(user.name || 'Player')}\n` +
+            `📱 User: ${escapeHtml(user.phone)}\n` +
+            `💵 Stake: KES ${Number(stake)}\n` +
+            `🏆 Potential win: KES ${Number(potentialWin || 0)}\n` +
+            `📋 Type: ${escapeHtml(betType || 'Sports')}\n` +
+            `🧾 Ticket: ${ticketId}\n\n` +
+            `Selections:\n${slipLines}${extraLegs}`
+        );
 
         await Transaction.create({ refId: ticketId, userPhone, type: 'bet', method: `${betType || 'Sports'} Bet`, amount: -stake });
 
@@ -1378,6 +1470,9 @@ mongoose.set('bufferCommands', false);
 mongoose.connect(process.env.MONGO_URI, mongooseOptions)
   .then(async () => {
     console.log('✅ Connected to MongoDB successfully!');
+    console.log(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID
+        ? '📨 Telegram notifications: ENABLED'
+        : '⚠️ Telegram notifications: DISABLED (missing TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID)');
 
     // 3. Initialize Virtual Engine
     try {
